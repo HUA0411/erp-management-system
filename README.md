@@ -266,15 +266,20 @@ npm run format:check  # 只检查不修改
 | `AI_ALLOWED_HOSTS`          | AI 服务商域名白名单。留空表示不限制（仍会拦截 http 与内网地址）                                                    |
 | `AI_ALLOW_INSECURE_BASEURL` | 使用内网自建模型（Ollama 等）时设为 `1`，**会关闭 AI 接口地址的 SSRF 防护**                                        |
 | `AI_KEY_ENC_SECRET`         | 加密 `ai_config.api_key` 的密钥。留空则从 `JWT_SECRET` 派生。轮换后需重新保存一次 AI 配置                          |
+| `AI_CHAT_RATE_LIMIT`        | AI 对话单独限流（次/分·IP，默认 20）。全局 300 次/分对 LLM 过于宽松                                                |
+| `AI_LLM_MAX_ATTEMPTS`       | 上游模型调用最大尝试次数（含首次，默认 3）。仅对 429/5xx/超时/网络错误重试，并尊重 `Retry-After`                   |
+| `AI_DAILY_TOKEN_BUDGET`     | 每租户每日 token 预算（输入+输出），`0` 表示不限制。超限后新对话返回 40048                                         |
 
 已内置的防护：
 
-- 全局限流（默认 300 次/分·IP），登录接口单独收紧为 8 次/分·IP
+- 全局限流（默认 300 次/分·IP），登录接口单独收紧为 8 次/分·IP，AI 对话默认 20 次/分·IP
+- AI 用量按租户按天落库（`ai_usage_daily`），可配置日预算；同一用户同时只允许一条进行中的对话
 - helmet 安全响应头；生产环境启用 CSP，关闭 `X-Powered-By`
 - Swagger 仅在非生产环境暴露
 - 上传白名单仅位图格式（**不含 svg**），`/uploads` 强制 `Content-Disposition: attachment`
 - AI 接口地址出站校验：强制 https、拦截环回/私有/链路本地/云元数据地址，
-  并对域名做 DNS 解析后二次校验
+  并对域名做 DNS 解析后二次校验（校验结果缓存 5 分钟）
+- AI 上游失败自动重试（指数退避 + 抖动），客户端断开时取消上游请求
 - `ai_config.api_key` 以 AES-256-GCM 加密落库
 - JWT 可吊销：改密码 / 管理员重置密码 / 停用账号后，已签发 token 在 5 秒内失效
 

@@ -21,6 +21,25 @@ import { BusinessException } from '../exceptions/business.exception';
  * 生产环境建议再配 AI_ALLOWED_HOSTS 白名单，只允许已知服务商域名。
  */
 
+/**
+ * DNS 校验结果短缓存：AI 对话每次都会走 getCredentials() → 校验 baseUrl，
+ * 每次都做一次 DNS lookup 是纯浪费（系统解析器虽有缓存，但跨进程并发时仍会重复）。
+ * 缓存 5 分钟，同时保留「字面量/协议/白名单」每次实时校验；
+ * 代价是 DNS rebinding 的 TOCTOU 窗口从「每次请求」变成「最多 5 分钟」，可接受。
+ */
+const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
+const dnsCache = new Map<string, number>();
+
+function dnsCacheFresh(host: string): boolean {
+  const at = dnsCache.get(host);
+  if (at === undefined) return false;
+  if (Date.now() - at > DNS_CACHE_TTL_MS) {
+    dnsCache.delete(host);
+    return false;
+  }
+  return true;
+}
+
 function isBlockedIPv4(host: string): boolean {
   if (isIP(host) !== 4) return false;
   const [a, b] = host.split('.').map(Number);
@@ -110,20 +129,25 @@ export async function assertSafeOutboundUrl(raw: string, fieldLabel = '接口地
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) {
       throw new BusinessException(`${fieldLabel}主机名不合法`, 40042);
     }
-    // 关键一步：解析域名，检查它实际指向哪里
-    let records: Array<{ address: string }>;
-    try {
-      records = await lookup(host, { all: true });
-    } catch {
-      throw new BusinessException(`${fieldLabel}无法解析该域名`, 40042);
-    }
-    if (!records.length) {
-      throw new BusinessException(`${fieldLabel}无法解析该域名`, 40042);
-    }
-    for (const r of records) {
-      if (isBlockedAddress(r.address)) {
-        throw new BusinessException(`${fieldLabel}解析后指向内网地址，已拒绝`, 40043);
+    // 关键一步：解析域名，检查它实际指向哪里（5 分钟内复用上次校验结果）
+    if (!dnsCacheFresh(host)) {
+      let records: Array<{ address: string }>;
+      try {
+        records = await lookup(host, { all: true });
+      } catch {
+        throw new BusinessException(`${fieldLabel}无法解析该域名`, 40042);
       }
+      if (!records.length) {
+        throw new BusinessException(`${fieldLabel}无法解析该域名`, 40042);
+      }
+      for (const r of records) {
+        if (isBlockedAddress(r.address)) {
+          throw new BusinessException(`${fieldLabel}解析后指向内网地址，已拒绝`, 40043);
+        }
+      }
+      // 防止被大量随机域名撑爆内存
+      if (dnsCache.size > 500) dnsCache.clear();
+      dnsCache.set(host, Date.now());
     }
   }
 

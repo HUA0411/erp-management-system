@@ -31,6 +31,7 @@ const BUSINESS_TABLES = [
   'ai_message',
   'ai_pending_action',
   'ai_report',
+  'ai_usage_daily',
 ];
 
 /**

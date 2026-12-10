@@ -6,6 +6,7 @@ import { AiConversationEntity } from '../entities/ai-conversation.entity';
 import { AiMessageEntity } from '../entities/ai-message.entity';
 import { AiPendingActionEntity } from '../entities/ai-pending-action.entity';
 import { AiReportEntity } from '../entities/ai-report.entity';
+import { AiUsageDailyEntity } from '../entities/ai-usage-daily.entity';
 import { ProductEntity } from '../entities/product.entity';
 import { SupplierEntity, CustomerEntity } from '../entities/partner.entity';
 import { InventoryEntity } from '../entities/inventory.entity';
@@ -29,6 +30,7 @@ import { FinanceAgentTools } from './tools/finance.tools';
 import { BaseAgentTools } from './tools/base.tools';
 import { ClarifyToolBootstrap } from './tools/clarify.tool';
 import { AiConfigService } from './ai-config.service';
+import { AiUsageService } from './ai-usage.service';
 import { PendingActionsService } from './pending-actions.service';
 import { AgentReportService } from './agent-report.service';
 import { AgentService } from './agent.service';
@@ -50,6 +52,7 @@ import { AiAgentController } from './ai-agent.controller';
       AiMessageEntity,
       AiPendingActionEntity,
       AiReportEntity,
+      AiUsageDailyEntity,
       ProductEntity,
       SupplierEntity,
       CustomerEntity,
@@ -77,6 +80,7 @@ import { AiAgentController } from './ai-agent.controller';
     SaleAgentTools,
     FinanceAgentTools,
     AiConfigService,
+    AiUsageService,
     PendingActionsService,
     AgentReportService,
     DeepSeekLlmClient,

@@ -1,8 +1,10 @@
 import { Body, Controller, Get, HttpCode, Param, ParseIntPipe, Post, Put, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { Response } from 'express';
 import { AgentService } from './agent.service';
 import { AiConfigService } from './ai-config.service';
+import { AiUsageService } from './ai-usage.service';
 import { PendingActionsService } from './pending-actions.service';
 import { AgentReportService } from './agent-report.service';
 import { AiChatDto, AiConfigDto } from './dto/ai-agent.dto';
@@ -27,6 +29,7 @@ export class AiAgentController {
   constructor(
     private readonly agentService: AgentService,
     private readonly configService: AiConfigService,
+    private readonly usageService: AiUsageService,
     private readonly pendingActions: PendingActionsService,
     private readonly reportService: AgentReportService,
   ) {}
@@ -52,7 +55,16 @@ export class AiAgentController {
   /**
    * 对话（SSE 流式）：读自动执行、写生成提案、模糊先追问。
    * 事件：{type:'text',text} 文本增量 | {type:'card',card} 交互卡片 | {type:'done',data} 完成 | {type:'error',data} 错误
+   *
+   * 单独限流：全局 300 次/分钟对 LLM 太宽松，一次对话可能调用模型 8 轮。
+   * 客户端断开（关抽屉/刷新/点停止）时通过 AbortController 取消上游请求。
    */
+  @Throttle({
+    default: {
+      limit: Math.max(1, Number(process.env.AI_CHAT_RATE_LIMIT ?? 20) || 20),
+      ttl: 60_000,
+    },
+  })
   @Post('chat')
   @HttpCode(200)
   async chat(
@@ -66,17 +78,28 @@ export class AiAgentController {
     res.setHeader('X-Accel-Buffering', 'no'); // nginx 等反代关闭缓冲，保证实时
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
+    const abort = new AbortController();
+    // 正常结束时会先移除监听再 res.end()，所以这里触发只可能是客户端提前断开
+    const onClose = (): void => {
+      if (!res.writableEnded) abort.abort();
+    };
+    res.on('close', onClose);
+
     const write = (payload: unknown): void => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     try {
-      const result = await this.agentService.chat(user, dto, (event) => write(event));
+      const result = await this.agentService.chat(user, dto, (event) => write(event), abort.signal);
       write({ type: 'done', data: result });
     } catch (err) {
-      write({ type: 'error', data: this.errorBody(err) });
+      // 客户端已断开时不要再往关闭的流里写错误
+      if (!abort.signal.aborted) write({ type: 'error', data: this.errorBody(err) });
     } finally {
-      res.end();
+      res.off('close', onClose);
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
   }
 
@@ -96,6 +119,12 @@ export class AiAgentController {
   @Post('pending/:id/cancel')
   cancel(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: TenantContextData) {
     return this.pendingActions.cancel(id, user);
+  }
+
+  /** 今日 token 用量与预算（成本可观测） */
+  @Get('usage/today')
+  usageToday(@CurrentUser() user: TenantContextData) {
+    return this.usageService.summaryToday(user.companyId);
   }
 
   /** 最近会话（操作时间线） */

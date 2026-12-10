@@ -23,6 +23,7 @@ import { AiConversationEntity } from '../entities/ai-conversation.entity';
 import { AiMessageEntity } from '../entities/ai-message.entity';
 import { AiPendingActionEntity } from '../entities/ai-pending-action.entity';
 import { AiReportEntity } from '../entities/ai-report.entity';
+import { AiUsageDailyEntity } from '../entities/ai-usage-daily.entity';
 
 export const dataSourceOptions: MysqlConnectionOptions = {
   type: 'mysql',
@@ -62,6 +63,7 @@ export const dataSourceOptions: MysqlConnectionOptions = {
     AiMessageEntity,
     AiPendingActionEntity,
     AiReportEntity,
+    AiUsageDailyEntity,
   ],
   migrations: [__dirname + '/migrations/*.{ts,js}'],
   subscribers: [TenantSubscriber],

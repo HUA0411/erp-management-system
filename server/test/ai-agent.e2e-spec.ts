@@ -42,7 +42,8 @@ class FakeLlmClient implements AgentLlmClient {
       onDelta({ text: res.content.slice(0, 5) });
       onDelta({ text: res.content.slice(5) });
     }
-    return res;
+    // 模拟服务商返回 usage，供用量统计/预算用例断言
+    return { ...res, usage: res.usage ?? { promptTokens: 10, completionTokens: 5, totalTokens: 15 } };
   }
 
   async testConnection(_credentials: LlmCredentials): Promise<ConnectionTestResult> {
@@ -82,6 +83,7 @@ describe('AI 助手 e2e（真实 MySQL + FakeLlmClient）', () => {
     await dataSource.query('DELETE FROM ai_pending_action');
     await dataSource.query('DELETE FROM ai_conversation');
     await dataSource.query('DELETE FROM ai_report');
+    await dataSource.query('DELETE FROM ai_usage_daily');
     await dataSource.query('DELETE FROM ai_config');
     await dataSource.destroy();
 
@@ -418,5 +420,34 @@ describe('AI 助手 e2e（真实 MySQL + FakeLlmClient）', () => {
       request(app.getHttpServer()).get(`/api/ai-agent/conversations/${cid}/messages`),
     );
     expect(zr.body.code).toBe(40411);
+  });
+
+  it('token 用量按租户按天累计，可通过接口查询', async () => {
+    const demo = await login('DEMO', 'admin', '123456');
+    const token = demo.body.data.token;
+
+    await chatEvents(token, { message: '再查一次缺货' });
+
+    const usage = await auth(token)(request(app.getHttpServer()).get('/api/ai-agent/usage/today'));
+    expect(usage.body.code).toBe(0);
+    expect(usage.body.data.used).toBeGreaterThan(0);
+    expect(usage.body.data.budget).toBe(0); // 默认不限制
+  });
+
+  it('日预算用完后拒绝新对话（返回 40048）', async () => {
+    const demo = await login('DEMO', 'admin', '123456');
+    const token = demo.body.data.token;
+    const old = process.env.AI_DAILY_TOKEN_BUDGET;
+    process.env.AI_DAILY_TOKEN_BUDGET = '1';
+    try {
+      const res = await postChat(token, { message: '预算测试' });
+      const errorEvent = parseSse(res.text).find((e) => e.type === 'error') as {
+        data?: { code?: number };
+      };
+      expect(errorEvent?.data?.code).toBe(40048);
+    } finally {
+      if (old === undefined) delete process.env.AI_DAILY_TOKEN_BUDGET;
+      else process.env.AI_DAILY_TOKEN_BUDGET = old;
+    }
   });
 });

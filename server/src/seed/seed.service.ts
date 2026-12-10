@@ -279,6 +279,16 @@ export class SeedService {
     const repo = manager.getRepository(PermissionEntity);
     const map = new Map<string, number>();
     for (const p of flattenPermissions()) {
+      /**
+       * 全新库先跑迁移再 seed：BaseViewPermissions 等数据迁移会先插入部分权限码
+       * （product:view / supplier:view / customer:view）。这里必须按 code 复用已有行，
+       * 否则 seed 直接撞 sys_permission.code 唯一索引，`npm run db:init` 在空库上必失败。
+       */
+      const existing = await repo.findOne({ where: { code: p.code } });
+      if (existing) {
+        map.set(p.code, existing.id);
+        continue;
+      }
       const parentId = p.parentCode ? (map.get(p.parentCode) ?? 0) : 0;
       const result = await repo.insert({
         parentId,
@@ -736,6 +746,20 @@ export class SeedService {
         price: l.price,
         amount: l.amount,
       })),
+    );
+
+    /**
+     * 两张待办单据固定用了今天的 0001 号，但没经过 nextNo()。
+     * 不同步计数器的话，当天第一次新建采购/销售单会再次生成 0001，
+     * 撞上 (company_id, order_no) 唯一键；事务回滚又把计数器一起回滚，
+     * 重试永远撞同一个号 —— 表现为刚初始化完就"当前操作较为频繁"。
+     */
+    const todayYmd = ymd(today);
+    await manager.query(
+      `INSERT INTO \`seq_counter\` (company_id, name, day, n)
+       VALUES (?, 'purchase_order.order_no', ?, 1), (?, 'sale_order.order_no', ?, 1)
+       ON DUPLICATE KEY UPDATE n = GREATEST(n, VALUES(n))`,
+      [companyId, todayYmd, companyId, todayYmd],
     );
   }
 

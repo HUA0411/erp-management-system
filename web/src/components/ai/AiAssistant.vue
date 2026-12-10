@@ -200,8 +200,9 @@
                 />
               </div>
               <div class="input-right">
-                <span class="input-tip">Enter 发送</span>
-                <el-button type="primary" :loading="thinking" :disabled="!input.trim()" @click="send">
+                <span class="input-tip">{{ streaming ? '生成中' : 'Enter 发送' }}</span>
+                <el-button v-if="streaming" type="danger" plain @click="stop">停止</el-button>
+                <el-button v-else type="primary" :disabled="!input.trim() || thinking" @click="send">
                   发送
                 </el-button>
               </div>
@@ -214,7 +215,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 // 全局图标注册已移除，模板里用到的图标必须显式引入
 import { ChatDotRound } from '@element-plus/icons-vue';
@@ -272,8 +273,12 @@ function setCardsRef(idx: number, el: Element | ComponentPublicInstance | null) 
 }
 const input = ref('');
 const thinking = ref(false);
+/** 是否正在接收 SSE 流（与 thinking 区分：确认/取消提案时 thinking 也为 true，但没有可停止的流） */
+const streaming = ref(false);
 const conversationId = ref<number | null>(null);
 const scrollRef = ref<HTMLElement>();
+/** 当前进行中的 SSE 请求；停止 / 关抽屉 / 组件卸载时 abort，避免服务端继续烧 token */
+let activeController: AbortController | null = null;
 
 // 思考强度（DeepSeek v4 思考模式）：none=关闭思考 / low / high / max，默认 high
 const effortOptions = ['none', 'low', 'high', 'max'] as const;
@@ -449,42 +454,66 @@ async function saveConfig() {
   }
 }
 
-/** SSE 流式读取：逐行解析 data: {...} 事件 */
+/** SSE 流式读取：逐行解析 data: {...} 事件；支持 AbortController 取消 */
 async function streamChat(body: string, onEvent: (evt: SseEvent) => void): Promise<void> {
   const token = localStorage.getItem('token') || '';
+  const controller = new AbortController();
+  activeController = controller;
   let resp: Response;
   try {
-    resp = await fetch('/api/ai-agent/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body,
-    });
-  } catch {
-    throw new Error('网络错误');
-  }
-  if (!resp.ok || !resp.body) throw new Error('请求失败');
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t.startsWith('data:')) continue;
-      const payload = t.slice(5).trim();
-      if (!payload) continue;
-      try {
-        onEvent(JSON.parse(payload) as SseEvent);
-      } catch {
-        // 忽略无法解析的行
+    try {
+      resp = await fetch('/api/ai-agent/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      // 用户主动停止：向上抛原始 AbortError，由 runChat 区分"停止"和"网络错误"
+      if ((err as Error)?.name === 'AbortError') throw err;
+      throw new Error('网络错误');
+    }
+    if (!resp.ok || !resp.body) throw new Error('请求失败');
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t.startsWith('data:')) continue;
+        const payload = t.slice(5).trim();
+        if (!payload) continue;
+        try {
+          onEvent(JSON.parse(payload) as SseEvent);
+        } catch {
+          // 忽略无法解析的行
+        }
       }
     }
+  } finally {
+    if (activeController === controller) activeController = null;
   }
 }
+
+/** 停止生成：中断 SSE 流，服务端会通过 res.on('close') 取消上游 LLM 请求 */
+function stop(): void {
+  if (!activeController) return;
+  activeController.abort();
+  streaming.value = false;
+  thinking.value = false;
+}
+
+// 关闭抽屉时停止生成，避免后台继续消耗 token
+watch(visible, (open) => {
+  if (!open) stop();
+});
+
+onBeforeUnmount(() => stop());
 
 /** 发起流式对话：文本实时追加、卡片实时渲染 */
 async function runChat(message: string) {
@@ -492,6 +521,7 @@ async function runChat(message: string) {
   const assistantMsg = reactive<ChatMsg>({ role: 'assistant', content: '', cards: [] });
   messages.value.push(assistantMsg);
   thinking.value = true;
+  streaming.value = true;
   scrollToBottom();
   try {
     await streamChat(
@@ -521,9 +551,14 @@ async function runChat(message: string) {
         }
       },
     );
-  } catch {
-    assistantMsg.content = assistantMsg.content || '网络错误，请稍后重试。';
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      assistantMsg.content = assistantMsg.content || '已停止生成，可重新发送。';
+    } else {
+      assistantMsg.content = assistantMsg.content || '网络错误，请稍后重试。';
+    }
   } finally {
+    streaming.value = false;
     thinking.value = false;
     scrollToBottom();
   }
