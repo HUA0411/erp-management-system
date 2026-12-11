@@ -46,6 +46,9 @@ jobs:
         env:
           MYSQL_ROOT_PASSWORD: test
           MYSQL_DATABASE: erp_system_test
+          # 应用侧 TypeORM 连接固定 timezone=+08:00；容器若是 UTC，
+          # DATETIME 会被按东八区解析，锁定时间等用例会算成已过期。
+          TZ: Asia/Shanghai
         ports:
           - 3306:3306
         options: >-
