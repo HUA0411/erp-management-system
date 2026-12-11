@@ -49,13 +49,17 @@ export class AiConfigService implements OnModuleInit {
 
   async view(user: TenantContextData): Promise<AiConfigView> {
     const cfg = await this.configRepo.findOne({ where: { companyId: user.companyId } });
+    // 密钥轮换 / 密文损坏时，解密会抛错。不能让它把 status 打成 500 ——
+    // 否则前端整个 AI 面板都打不开，用户也没机会重新填 Key。
+    // 这里降级为「未配置」，但保留服务商/地址/模型，用户只需重新填 API Key。
+    const apiKey = cfg ? this.tryDecrypt(cfg.apiKey) : null;
     return {
-      configured: !!cfg,
+      configured: !!cfg && apiKey !== null,
       canConfigure: await this.canConfigure(user),
       provider: cfg?.provider ?? 'custom',
       baseUrl: cfg?.baseUrl ?? 'https://api.deepseek.com',
       model: cfg?.model ?? '',
-      keyMasked: cfg ? this.maskKey(decryptSecret(cfg.apiKey)) : undefined,
+      keyMasked: apiKey !== null ? this.maskKey(apiKey) : undefined,
     };
   }
 
@@ -66,7 +70,16 @@ export class AiConfigService implements OnModuleInit {
     const companyId = user.companyId;
     const existing = await this.configRepo.findOne({ where: { companyId } });
 
-    const apiKey = dto.apiKey?.trim() || existing?.apiKey || '';
+    const inputKey = dto.apiKey?.trim();
+    // 没填新 Key 时沿用旧密文；但旧密文解不开（密钥轮换/损坏）就必须让用户重填，
+    // 否则会把无法使用的密文原样存回去，保存成功却依然不可用。
+    if (!inputKey && existing && this.tryDecrypt(existing.apiKey) === null) {
+      throw new BusinessException(
+        '已保存的 API Key 无法解密（加密密钥可能已轮换），请重新填写 API Key',
+        40035,
+      );
+    }
+    const apiKey = inputKey || existing?.apiKey || '';
     if (!apiKey) {
       throw new BusinessException('请填写 API Key', 40033);
     }
@@ -110,7 +123,14 @@ export class AiConfigService implements OnModuleInit {
       throw new BusinessException('无权限配置 AI 服务', 40300);
     }
     const existing = await this.configRepo.findOne({ where: { companyId: user.companyId } });
-    const apiKey = dto.apiKey?.trim() || (existing ? decryptSecret(existing.apiKey) : undefined);
+    let apiKey = dto.apiKey?.trim();
+    if (!apiKey && existing) {
+      const stored = this.tryDecrypt(existing.apiKey);
+      if (stored === null) {
+        return { ok: false, message: '已保存的 API Key 无法解密（加密密钥可能已轮换），请重新填写' };
+      }
+      apiKey = stored;
+    }
     if (!apiKey) return { ok: false, message: '请填写 API Key' };
     // 测试连接同样会发出站请求，必须走同一道校验（否则这就是绕过点）
     const baseUrl = await assertSafeOutboundUrl(
@@ -131,7 +151,27 @@ export class AiConfigService implements OnModuleInit {
     const cfg = await this.configRepo.findOne({ where: { companyId } });
     if (!cfg) return null;
     await assertSafeOutboundUrl(cfg.baseUrl, 'AI 接口地址');
-    return { apiKey: decryptSecret(cfg.apiKey), baseUrl: cfg.baseUrl, model: cfg.model };
+    const apiKey = this.tryDecrypt(cfg.apiKey);
+    if (apiKey === null) {
+      throw new BusinessException(
+        'AI 服务配置的 API Key 无法解密（加密密钥可能已轮换），请重新保存配置',
+        40036,
+      );
+    }
+    return { apiKey, baseUrl: cfg.baseUrl, model: cfg.model };
+  }
+
+  /**
+   * 解密失败不抛给调用方：密钥轮换、密文损坏、手工改库都可能触发。
+   * 返回 null 表示「这条配置存在但不可用」，由各调用点决定降级方式。
+   */
+  private tryDecrypt(stored: string | null | undefined): string | null {
+    try {
+      return decryptSecret(stored);
+    } catch (err) {
+      this.logger.warn(`AI 配置解密失败，按未配置处理: ${(err as Error).message}`);
+      return null;
+    }
   }
 
   private async canConfigure(user: TenantContextData): Promise<boolean> {

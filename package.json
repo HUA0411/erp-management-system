@@ -18,10 +18,12 @@
     "db:reset": "npm run db:reset -w server",
     "db:demo": "npm run db:demo -w server",
     "test": "npm run test -w server",
+    "perf:bench": "node scripts/perf/bench.mjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"server/src/**/*.ts\" \"server/test/**/*.ts\" \"web/src/**/*.{ts,vue}\" \"shared/src/**/*.ts\" \"*.{json,js,mjs}\"",
-    "format:check": "prettier --check \"server/src/**/*.ts\" \"server/test/**/*.ts\" \"web/src/**/*.{ts,vue}\" \"shared/src/**/*.ts\""
+    "format:check": "prettier --check \"server/src/**/*.ts\" \"server/test/**/*.ts\" \"web/src/**/*.{ts,vue}\" \"shared/src/**/*.ts\"",
+    "db:init:prod": "npm run db:create && npm run db:migrate && npm run db:init:prod -w server"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

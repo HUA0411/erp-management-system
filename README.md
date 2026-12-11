@@ -82,6 +82,7 @@ npm run dev
 
 ```bash
 npm run db:init     # 建库 + 迁移 + 种子（含演示数据，幂等）
+npm run db:init:prod # 生产初始化：只建权限/租户/管理员（SEED_* 环境变量）
 npm run db:reset    # 清空全部业务数据，保留权限/角色/用户模板（客户干净起步）
 npm run db:demo     # 清空后重新注入演示数据（恢复出厂演示状态）
 ```
@@ -96,6 +97,25 @@ npm run db:demo     # 清空后重新注入演示数据（恢复出厂演示状�
 - 📜 **授权模板**：`docs/授权协议模板.md`（源码授权范围与限制）
 
 **定制成本**：品牌换肤改 `web/src/config/brand.ts` 一个文件；新增页面照抄现有模式；新增业务模块照抄现有 module 结构。技术栈为国内主流（NestJS + Vue3 + Element Plus + MySQL），接单方易维护、易交付。
+
+## ⚡ 性能
+
+在 100 万级业务数据（10 万销售订单、40 万库存流水、40 万操作日志）上实测：
+
+| 接口 | 优化前 P50 | 优化后 P50 | 提升 |
+| --- | ---: | ---: | ---: |
+| 首页看板 `dashboard/summary` | 1093.8 ms | **1.77 ms** | **约 618 倍** |
+| 热销榜 `top-products` | 325.7 ms | **1.73 ms** | 188 倍 |
+| 最近单据 `recent-orders` | 244.0 ms | **1.72 ms** | 142 倍 |
+| 订单详情 / 库存流水 / 操作日志 | 42 ms | **3–4 ms** | 约 11–13 倍 |
+| 商品列表 | 47.2 ms | **4.96 ms** | 9.5 倍 |
+
+看板吞吐从 4.9 req/s 提升到 2682 req/s。核心手段：补齐 39 个查询路径索引、
+把追加型流水表的总数改成 O(1) 计数器、看板查询重写（去列函数/覆盖索引/并行/短 TTL）、
+前端字体分片 + AI 组件按需加载 + 流式渲染降复杂度。
+
+压测脚本：`npm run perf:bench`（见 `scripts/perf/bench.mjs`）。
+完整方法与冷热缓存口径见 [docs/性能优化报告.md](docs/性能优化报告.md)。
 
 ## 🏗 架构设计
 
@@ -154,6 +174,9 @@ if (!claimed) throw new BusinessException('该订单已被处理，请刷新后�
 ```
 ├── package.json            # npm workspaces + 一键脚本（dev / db:init / test）
 ├── ecosystem.config.js     # PM2 生产集群配置
+├── Dockerfile              # API 镜像（web/Dockerfile 为前端 + nginx）
+├── docker-compose.yml      # 一套命令拉起 mysql + api + web
+├── .github/workflows/ci.yml# CI：lint / 格式 / 类型检查 / 单测 / 构建
 ├── scripts/smoke-test.ps1  # 接口冒烟测试（业务闭环/防超卖/盘点/收付款）
 ├── shared/src/index.ts     # 前后端共享类型（import type，零运行时）
 ├── server/                 # NestJS 后端
@@ -162,19 +185,20 @@ if (!claimed) throw new BusinessException('该订单已被处理，请刷新后�
 │   │   ├── tenant/         # 租户上下文/中间件/订阅器/基类实体
 │   │   ├── database/       # 数据源/命名策略/迁移
 │   │   ├── seed/           # 幂等种子数据
-│   │   ├── entities/       # 22 张表实体
+│   │   ├── entities/       # 30 个实体（21 个文件）
 │   │   └── {auth,users,roles,permissions,logs,categories,products,suppliers,customers,purchase,sale,inventory,finance,dashboard}/   # 业务模块
 │   └── test/               # e2e 测试
 └── web/                    # Vue3 前端
-    └── src/views/          # 21 个页面（登录/看板/各业务模块）
+    ├── src/components/crud/# 共用页面：订单/出库入库/往来单位（销售与采购各只是一个薄封装）
+    └── src/views/          # 22 个页面（登录/看板/各业务模块）
 ```
 
 ## 🧪 测试
 
 ```bash
-npm run test                      # 单测 52 用例 / 7 个套件
+npm run test                      # 单测 85 用例 / 14 个套件
 npm run test:e2e:init -w server   # 首次：创建并初始化独立测试库 erp_system_test
-npm run test:e2e -w server        # e2e 73 用例 / 5 个套件
+npm run test:e2e -w server        # e2e 75 用例 / 5 个套件
 ```
 
 单测覆盖的是「错了不会报错、只会让数据不对」的那部分逻辑：
@@ -203,7 +227,7 @@ e2e 里有三组**回归用例，每一条都对应一个真实发生过的缺�
 
 > **e2e 必须串行跑**（`jest-e2e.json` 里 `maxWorkers: 1`）。5 个套件共用同一个
 > `erp_system_test` 库，并行时会互相踩：登录锁定用例会把别的套件正在用的账号锁上，
-> 并发用例的清理会删掉别的套件刚建的数据。串行跑完 73 个用例总共 3 秒，不值得为并行冒险。
+> 并发用例的清理会删掉别的套件刚建的数据。串行跑完 75 个用例总共 3 秒，不值得为并行冒险。
 
 > **e2e 强制使用独立测试库。** 测试会对 `ai_config` 等表执行清空操作，
 > 打到生产库会直接抹掉真实配置。库名不以 `_test` 结尾时 `test/assert-test-db.ts`
@@ -242,19 +266,32 @@ npm run format:check  # 只检查不修改
 
 ## 📦 构建产物
 
-前端改为**按需引入 Element Plus**（`unplugin-vue-components`），首屏体积：
+前端按需引入 Element Plus（`unplugin-vue-components`），并把大依赖拆成按需 chunk：
 
-|             | 全量引入  | 按需引入                        |
-| ----------- | --------- | ------------------------------- |
-| 首屏 JS+CSS | 1600.7 KB | **313.8 KB**                    |
-| 首屏 gzip   | 449 KB    | **104 KB**                      |
-| 最大 chunk  | 1.3 MB    | 524 KB（ECharts，看板页懒加载） |
+| 资源 | 体积（raw / gzip） | 加载时机 |
+| --- | --- | --- |
+| 入口 `index.js` | 99.2 KB / 37.7 KB | 首屏 |
+| `vendor-vue` | 182.7 KB / 67.1 KB | 首屏（长期缓存） |
+| 入口 CSS（含中文字体分片声明） | 290.7 KB / 107.6 KB | 首屏 |
+| `MainLayout` | 42.1 KB / 14.6 KB | 登录后 |
+| AI 面板 | 37.5 KB / 约 12 KB | 独立异步 chunk |
+| AI Markdown（marked + DOMPurify） | 73.0 KB / 24.3 KB | 第一次对话时 |
+| ECharts | 523.9 KB / 175.9 KB | 看板页懒加载 |
+
+- **中文字体**：改用 `unicode-range` 分片后，浏览器只下载页面实际用到的子集。
+  实测 UI 共 843 个汉字，400+600 两个字重合计约 **1.2 MB**（原来 3 个字重约 3.5 MB）。
+  代价是 CSS 里多了约 64 KB gzip 的 `@font-face` 声明，但省掉 2.3 MB 字体流量。
+- **AI 面板**不再打进 MainLayout：`marked`/`DOMPurify` 只在第一次渲染 AI 消息时加载。
+- **vendor 拆分**只针对 echarts / markdown / vue 这类明确的共享大依赖；Element Plus 交给
+  Rollup 按路由自动拆，避免入口 preload 一个 800 KB 的全量包。
 
 侧边栏图标原先用 `import * as Icons` 动态取值，打包器无法 tree-shaking，
 把约 300 个图标全打进了包里。改成显式映射表 `layout/menu-icons.ts`。
 
 > ⚠️ 在「系统管理 → 权限管理」给菜单选新图标时，必须把该图标加进
 > `layout/menu-icons.ts`，否则菜单不显示图标（不报错，只是空白）。
+
+完整优化方法与压测数据见 [docs/性能优化报告.md](docs/性能优化报告.md)。
 
 ## 🔒 安全须知
 
@@ -285,31 +322,41 @@ npm run format:check  # 只检查不修改
 
 ## 🚢 生产部署
 
+完整步骤与上线检查清单见 [`docs/部署指南.md`](docs/部署指南.md)，这里只列两种形态：
+
+**A. 传统部署（Node + PM2 + nginx）**
+
 ```bash
-# 1. 构建
-npm run build       # server: nest build；web: vite build
-
-# 2. 启动后端（PM2 集群模式，多进程水平扩展）
+cp .env.example server/.env    # 必改 JWT_SECRET / DB_PASSWORD / AI_KEY_ENC_SECRET
+npm ci && npm run build
+npm run db:init:prod           # 只建权限 + 一个租户 + 一个管理员（需 SEED_* 变量）
 NODE_ENV=production pm2 start ecosystem.config.js
-
-# 3. 前端静态资源由 nginx 托管，并反向代理 /api 与 /uploads 到后端
 ```
 
-> `NODE_ENV=production` 时 Swagger 不再暴露，CSP 生效。
-> `.env` 权限应为 `600`（含数据库口令与 JWT 密钥）。
+**B. 容器部署（MySQL + API + nginx 一次拉起）**
 
-```nginx
-server {
-  listen 80;
-  root /path/to/web/dist;
-  location /api  { proxy_pass http://127.0.0.1:3000; }
-  location /uploads { proxy_pass http://127.0.0.1:3000; }
-}
+```bash
+docker compose build
+# 镜像内没有源码依赖的 ts-node 路径，迁移/初始化都用编译产物执行
+docker compose run --rm api npx typeorm migration:run -d dist/database/data-source.js
+docker compose run --rm -e SEED_COMPANY_CODE=ACME -e SEED_COMPANY_NAME=Acme科技 \
+  -e SEED_ADMIN_USERNAME=admin -e SEED_ADMIN_PASSWORD='强密码' \
+  api node dist/seed/seed-runner.js --production
+docker compose up -d
 ```
+
+- 探针：`GET /api/health`（存活）、`GET /api/ready`（就绪，含数据库探活）
+- `NODE_ENV=production` 时 Swagger 不暴露、CSP 生效；收到 SIGTERM 会优雅停机
+- 5xx 与 >1s 的慢请求会带 `X-Request-Id` 写入日志，便于与前端报错对齐
+- nginx 必须为 SSE 关闭响应缓冲（`proxy_buffering off`，仓库内 `web/deploy/nginx.conf` 已配置）
+- `.env` 权限应为 `600`（含数据库口令与 JWT 密钥）
+
+> 限流、读缓存、行数计数器是**进程内**实现：单实例或 PM2 单进程最稳妥；
+> 多进程/多副本会各算各的（限流可被绕过、缓存不一致），需要先接 Redis（见「扩展路径」）。
 
 ## 📈 扩展路径（架构预留）
 
-- **Redis 升级**：当前限流（@nestjs/throttler）与权限缓存为进程内存实现（单机/PM2 集群均可用）。多实例跨进程一致场景，将 `PermissionService` 缓存与 throttler store 替换为 Redis 即可，业务代码零改动
+- **Redis 升级**：限流（@nestjs/throttler）、权限缓存、看板缓存均为进程内存实现，单实例最稳妥；PM2 cluster / 多副本会各算各的（限流可被绕过、缓存不一致）。需要跨进程一致时，把 throttler store 与各 `TtlCache` 换成 Redis 即可，业务代码零改动
 - **多仓库/批次**：`inventory` 表加 `warehouse_id`/`batch_no` 维度即可扩展
 - **退货回冲**：新增退货单类型，复用 `InventoryService.movement`（type 扩展 `return`）
 

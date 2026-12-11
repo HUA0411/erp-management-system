@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { PurchaseOrderEntity, PurchaseOrderItemEntity } from '../entities/purchase.entity';
 import { PurchaseInboundEntity, PurchaseInboundItemEntity } from '../entities/inbound.entity';
 import { SupplierEntity } from '../entities/partner.entity';
@@ -8,15 +8,13 @@ import { ProductEntity } from '../entities/product.entity';
 import { InventoryService } from '../inventory/inventory.service';
 import { BusinessException } from '../common/exceptions/business.exception';
 import { TenantContext } from '../tenant/tenant-context';
-import { formatDateTime, formatDate, nextNo, round2, sleep, todayLocal } from '../common/utils/no-generator';
+import { formatDateTime, formatDate, nextNo, round2, todayLocal } from '../common/utils/no-generator';
+import { prepareOrderLines, withTxRetry, type OrderLineInput } from '../common/utils/order-support';
 import { claimStatus } from '../common/utils/claim-status';
+import { TtlCache } from '../common/utils/ttl-cache';
 import type { PageResult, PurchaseOrderItem } from '@erp/shared';
 
-export interface OrderLineInput {
-  productId: number;
-  quantity: number;
-  price: number;
-}
+export type { OrderLineInput };
 
 export interface PurchaseOrderQuery {
   page: number;
@@ -30,6 +28,7 @@ export interface PurchaseOrderQuery {
 @Injectable()
 export class PurchaseOrdersService {
   private readonly logger = new Logger(PurchaseOrdersService.name);
+  private readonly listCache = new TtlCache();
 
   constructor(
     @InjectDataSource() private readonly dataSource: DataSource,
@@ -54,11 +53,16 @@ export class PurchaseOrdersService {
     if (startDate) qb.andWhere('o.order_date >= :startDate', { startDate });
     if (endDate) qb.andWhere('o.order_date <= :endDate', { endDate });
 
-    const [rows, total] = await qb
-      .orderBy('o.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
+    const countQb = qb.clone();
+    const countKey = `purchase-orders:total:${TenantContext.companyId}:${keyword ?? ''}:${status ?? ''}:${startDate ?? ''}:${endDate ?? ''}`;
+    const [rows, total] = await Promise.all([
+      qb
+        .orderBy('o.id', 'DESC')
+        .skip((page - 1) * pageSize)
+        .take(pageSize)
+        .getMany(),
+      this.listCache.getOrSet(countKey, 5_000, () => countQb.getCount()),
+    ]);
 
     return {
       list: rows.map((o) => this.toItem(o)),
@@ -92,15 +96,16 @@ export class PurchaseOrdersService {
     items: OrderLineInput[];
   }): Promise<PurchaseOrderItem> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const supplier = await this.supplierRepo.findOne({
       where: { id: dto.supplierId, companyId, status: 1 },
     });
     if (!supplier) throw new BusinessException('供应商不存在或已停用', 40018);
 
-    const prepared = await this.prepareItems(dto.items);
-    const total = round2(prepared.lines.reduce((s, l) => s + l.amount, 0));
+    const lines = await prepareOrderLines(this.productRepo, companyId, dto.items);
+    const total = round2(lines.reduce((s, l) => s + l.amount, 0));
 
-    const orderId = await this.withNoRetry(async (manager) => {
+    const orderId = await withTxRetry(this.dataSource, async (manager) => {
       const orderNo = await nextNo(manager, 'purchase_order', 'order_no', companyId, 'PO');
       const id = await manager
         .getRepository(PurchaseOrderEntity)
@@ -118,18 +123,7 @@ export class PurchaseOrdersService {
         })
         .then((r) => r.identifiers[0].id as number);
 
-      await manager.getRepository(PurchaseOrderItemEntity).insert(
-        prepared.lines.map((l) => ({
-          orderId: id,
-          productId: l.productId,
-          productName: l.productName,
-          spec: l.spec,
-          unit: l.unit,
-          quantity: l.quantity,
-          price: l.price,
-          amount: l.amount,
-        })),
-      );
+      await manager.getRepository(PurchaseOrderItemEntity).insert(lines.map((l) => ({ orderId: id, ...l })));
       return id;
     });
     const order = await this.detail(orderId);
@@ -142,6 +136,7 @@ export class PurchaseOrdersService {
     dto: { supplierId?: number; orderDate?: string; remark?: string; items?: OrderLineInput[] },
   ): Promise<PurchaseOrderItem> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const order = await this.mustFind(id);
     if (order.status !== 'draft') throw new BusinessException('仅草稿状态的订单可编辑', 40021);
 
@@ -150,25 +145,11 @@ export class PurchaseOrdersService {
       : undefined;
     if (dto.supplierId && !supplier) throw new BusinessException('供应商不存在或已停用', 40018);
 
-    let lines:
-      | {
-          productId: number;
-          productName: string;
-          spec?: string;
-          unit?: string;
-          quantity: number;
-          price: number;
-          amount: number;
-        }[]
-      | undefined;
+    const lines = dto.items ? await prepareOrderLines(this.productRepo, companyId, dto.items) : undefined;
     let total = order.totalAmount;
-    if (dto.items) {
-      const prepared = await this.prepareItems(dto.items);
-      lines = prepared.lines;
-      total = round2(prepared.lines.reduce((s, l) => s + l.amount, 0));
-    }
+    if (lines) total = round2(lines.reduce((s, l) => s + l.amount, 0));
 
-    await this.withNoRetry(async (manager) => {
+    await withTxRetry(this.dataSource, async (manager) => {
       await manager.getRepository(PurchaseOrderEntity).update(
         { id },
         {
@@ -190,6 +171,7 @@ export class PurchaseOrdersService {
   }
 
   async remove(id: number): Promise<void> {
+    this.invalidateList(TenantContext.companyId);
     const order = await this.mustFind(id);
     if (order.status !== 'draft') throw new BusinessException('仅草稿状态的订单可删除', 40022);
     await this.dataSource.transaction(async (manager) => {
@@ -200,6 +182,7 @@ export class PurchaseOrdersService {
 
   async confirm(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     await this.mustFind(id);
     const count = await this.itemRepo.count({ where: { orderId: id } });
     if (!count) throw new BusinessException('订单没有明细，无法确认', 40024);
@@ -212,6 +195,7 @@ export class PurchaseOrdersService {
 
   async cancel(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     await this.mustFind(id);
 
     const claimed = await this.dataSource.transaction((manager) =>
@@ -230,6 +214,7 @@ export class PurchaseOrdersService {
    */
   async warehouse(id: number): Promise<{ inboundNo: string }> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const order = await this.mustFind(id);
     if (order.status !== 'confirmed') {
       throw new BusinessException('仅已确认的订单可入库', 40026);
@@ -237,7 +222,7 @@ export class PurchaseOrdersService {
     const items = await this.itemRepo.find({ where: { orderId: id } });
     if (!items.length) throw new BusinessException('订单没有明细', 40027);
 
-    return this.withNoRetry(async (manager) => {
+    return withTxRetry(this.dataSource, async (manager) => {
       const claimed = await claimStatus(
         manager,
         PurchaseOrderEntity,
@@ -305,55 +290,8 @@ export class PurchaseOrdersService {
     });
   }
 
-  /** 校验明细：商品存在且在租户内，补充冗余字段并计算金额 */
-  private async prepareItems(items: OrderLineInput[]) {
-    const productIds = [...new Set(items.map((i) => i.productId))];
-    const products = await this.productRepo.find({
-      where: { id: In(productIds), companyId: TenantContext.companyId, status: 1 },
-    });
-    const productMap = new Map(products.map((p) => [p.id, p]));
-    const lines = items.map((i) => {
-      const product = productMap.get(i.productId);
-      if (!product) throw new BusinessException(`商品 ID ${i.productId} 不存在或已停用`, 40019);
-      return {
-        productId: product.id,
-        productName: product.name,
-        spec: product.spec ?? undefined,
-        unit: product.unit ?? undefined,
-        quantity: i.quantity,
-        price: round2(i.price),
-        amount: round2(i.quantity * i.price),
-      };
-    });
-    return { lines, products };
-  }
-
-  /**
-   * 事务重试：仅针对可重试的数据库错误（1062 唯一键冲突 / 1213 死锁 / 1205 锁等待超时）。
-   * 每次重试前加随机退避 —— 失败事务若同时重试会再次撞在一起。
-   * 次数用尽后抛业务异常，避免 QueryFailedError 变成「服务器内部错误」。
-   */
-  private async withNoRetry<T>(fn: (manager: EntityManager) => Promise<T>): Promise<T> {
-    const MAX_ATTEMPTS = 4;
-    let lastError: unknown;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      try {
-        return await this.dataSource.transaction(fn);
-      } catch (err) {
-        lastError = err;
-        const errno = (err as { errno?: number })?.errno;
-        const retryable = errno === 1062 || errno === 1213 || errno === 1205;
-        if (retryable && attempt < MAX_ATTEMPTS - 1) {
-          await sleep(15 + Math.floor(Math.random() * 45) * (attempt + 1));
-          continue;
-        }
-        if (retryable) {
-          throw new BusinessException('当前操作较为频繁，请稍后重试', 40039);
-        }
-        throw err;
-      }
-    }
-    throw lastError;
+  private invalidateList(companyId: number): void {
+    this.listCache.deletePrefix(`purchase-orders:total:${companyId}:`);
   }
 
   private async mustFind(id: number): Promise<PurchaseOrderEntity> {

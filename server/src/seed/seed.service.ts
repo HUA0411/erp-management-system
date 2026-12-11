@@ -270,9 +270,52 @@ export class SeedService {
     await this.insertUsers(manager, t2Id, roleIdByCode, t2Users);
   }
 
+  /**
+   * 生产初始化：只建权限模板 + 一个租户 + 一个管理员。
+   *
+   * 与 seed() 的区别：不建 DEMO/T2 演示租户、不建 7 个默认密码账号、
+   * 不灌任何演示业务数据。管理员密码来自环境变量，且必须满足强度要求 ——
+   * 公网部署直接 `npm run seed` 会得到一堆 123456 账号，这是真实的上线风险。
+   */
+  async seedProduction(
+    manager: EntityManager,
+    opts: { companyCode: string; companyName: string; username: string; password: string },
+  ): Promise<void> {
+    const permIdByCode = await this.insertPermissions(manager);
+    const companyId = await this.insertTenant(manager, opts.companyCode, opts.companyName);
+    const roleIdByCode = await this.insertRoles(manager, permIdByCode, companyId);
+    await this.insertUsers(manager, companyId, roleIdByCode, [
+      {
+        username: opts.username,
+        password: opts.password,
+        realName: '系统管理员',
+        roleCodes: ['SUPER_ADMIN'],
+      },
+    ]);
+    this.logger.log(`生产初始化完成：租户 ${opts.companyCode}，管理员 ${opts.username}`);
+  }
+
   /** 演示业务数据（仅 DEMO 租户）：分类/供应商/客户/商品/历史订单/库存/收付款 */
   async seedBusiness(manager: EntityManager, companyId: number): Promise<void> {
     await this.insertBusinessData(manager, companyId);
+    await this.syncRowCounters(manager, companyId);
+  }
+
+  /**
+   * 用实际行数校准追加型流水表的计数器。
+   *
+   * 种子数据绕过业务服务直接 INSERT 流水，不会触发 InventoryService.movement 里的 +1；
+   * 全新库又是「先跑迁移（空表回填 0）后灌种子」，不校准的话列表总数会一直是 0。
+   */
+  private async syncRowCounters(manager: EntityManager, companyId: number): Promise<void> {
+    for (const table of ['inventory_record', 'sys_operation_log']) {
+      await manager.query(
+        `INSERT INTO sys_row_counter (company_id, table_name, n)
+         SELECT ?, ?, COUNT(*) FROM \`${table}\` WHERE company_id = ?
+         ON DUPLICATE KEY UPDATE n = VALUES(n)`,
+        [companyId, table, companyId],
+      );
+    }
   }
 
   private async insertPermissions(manager: EntityManager): Promise<Map<string, number>> {

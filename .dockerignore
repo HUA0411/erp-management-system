@@ -1,0 +1,20 @@
+# 构建上下文瘦身：node_modules 与构建产物一律在镜像内重新生成
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+coverage/
+.git/
+.github/
+server/uploads/
+logs/
+*.log
+npm-debug.log*
+
+# 环境与密钥不进镜像（运行时由 compose / 环境变量注入）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12

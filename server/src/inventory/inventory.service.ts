@@ -6,6 +6,7 @@ import { ProductEntity } from '../entities/product.entity';
 import { BusinessException } from '../common/exceptions/business.exception';
 import { TenantContext } from '../tenant/tenant-context';
 import { formatDateTime, todayYmd } from '../common/utils/no-generator';
+import { TtlCache } from '../common/utils/ttl-cache';
 import type { InventoryItem, InventoryRecordItem, InventoryRecordType, PageResult } from '@erp/shared';
 
 export interface MovementOptions {
@@ -23,6 +24,7 @@ export interface MovementOptions {
 @Injectable()
 export class InventoryService {
   private readonly logger = new Logger(InventoryService.name);
+  private readonly listCache = new TtlCache();
 
   constructor(
     @InjectDataSource() private readonly dataSource: DataSource,
@@ -39,6 +41,8 @@ export class InventoryService {
    */
   async movement(manager: EntityManager, opts: MovementOptions): Promise<{ balanceAfter: number }> {
     const { companyId, productId, delta, type, refType, refNo, operator, remark } = opts;
+    // 库存变化后当前库存/预警/流水总数都可能变，清掉该租户的读缓存
+    this.listCache.deletePrefix(`inventory:${companyId}:`);
     if (delta === 0) {
       const row = await manager.query(
         'SELECT quantity FROM inventory WHERE company_id = ? AND product_id = ?',
@@ -94,6 +98,12 @@ export class InventoryService {
         operator ?? null,
       ],
     );
+    // 流水行数 +1（与流水插入同一事务）：列表页无需再 COUNT 全表
+    await manager.query(
+      `INSERT INTO sys_row_counter (company_id, table_name, n) VALUES (?, 'inventory_record', 1)
+       ON DUPLICATE KEY UPDATE n = n + 1`,
+      [companyId],
+    );
     return { balanceAfter: balance };
   }
 
@@ -135,12 +145,30 @@ export class InventoryService {
      * 也就是说列表的分页器是假的，翻页看到的永远是同一批数据（total 却是对的）。
      * offset/limit 是直接拼进 SQL 的 LIMIT/OFFSET，不受 join 影响。
      */
-    const total = await qb.getCount();
-    const rows = await qb
-      .orderBy('p.id', 'DESC')
-      .offset((page - 1) * pageSize)
-      .limit(pageSize)
-      .getRawMany<Record<string, string | number | null>>();
+    /**
+     * 无筛选条件时 COUNT 只查 inventory 表（2 万行索引扫描），
+     * 只有 keyword/lowOnly 才需要 JOIN 商品表。原实现无条件 JOIN + COUNT(DISTINCT)，
+     * 每页多出 2 万次回表。
+     */
+    const countQb = this.inventoryRepo
+      .createQueryBuilder('i')
+      .where('i.company_id = :cid', { cid: companyId });
+    if (keyword || lowOnly) {
+      countQb.innerJoin(ProductEntity, 'p', 'p.id = i.product_id AND p.company_id = i.company_id');
+      if (keyword) {
+        countQb.andWhere('(p.name LIKE :kw OR p.code LIKE :kw)', { kw: `%${keyword}%` });
+      }
+      if (lowOnly) countQb.andWhere('i.quantity < p.safety_stock');
+    }
+    const countKey = `inventory:${companyId}:total:${keyword ?? ''}:${lowOnly ? 1 : 0}`;
+    const [total, rows] = await Promise.all([
+      this.listCache.getOrSet(countKey, 5_000, () => countQb.getCount()),
+      qb
+        .orderBy('p.id', 'DESC')
+        .offset((page - 1) * pageSize)
+        .limit(pageSize)
+        .getRawMany<Record<string, string | number | null>>(),
+    ]);
 
     const list: InventoryItem[] = rows.map((r) => {
       const quantity = Number(r.i_quantity ?? 0);
@@ -179,11 +207,19 @@ export class InventoryService {
     if (startDate) qb.andWhere('r.created_at >= :startDate', { startDate: `${startDate} 00:00:00` });
     if (endDate) qb.andWhere('r.created_at <= :endDate', { endDate: `${endDate} 23:59:59` });
 
-    const [rows, total] = await qb
-      .orderBy('r.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
+    const countQb = qb.clone();
+    const countKey = `inventory:${TenantContext.companyId}:records-total:${keyword ?? ''}:${type ?? ''}:${startDate ?? ''}:${endDate ?? ''}`;
+    const hasFilter = !!(keyword || type || startDate || endDate);
+    const [rows, total] = await Promise.all([
+      qb
+        .orderBy('r.id', 'DESC')
+        .skip((page - 1) * pageSize)
+        .take(pageSize)
+        .getMany(),
+      hasFilter
+        ? this.listCache.getOrSet(countKey, 3_000, () => countQb.getCount())
+        : this.recordCounterTotal(TenantContext.companyId),
+    ]);
 
     return {
       list: rows.map((r) => ({
@@ -205,35 +241,55 @@ export class InventoryService {
     };
   }
 
-  /** 库存预警（低于安全库存） */
-  async alerts(): Promise<InventoryItem[]> {
-    const companyId = TenantContext.companyId;
-    const rows = await this.inventoryRepo
-      .createQueryBuilder('i')
-      .innerJoin(ProductEntity, 'p', 'p.id = i.product_id AND p.company_id = i.company_id')
-      .addSelect('p.code', 'product_code')
-      .addSelect('p.name', 'product_name')
-      .addSelect('p.spec', 'spec')
-      .addSelect('p.unit', 'unit')
-      .addSelect('p.safety_stock', 'safety_stock')
-      .addSelect('p.sale_price', 'sale_price')
-      .where('i.company_id = :cid', { cid: companyId })
-      .andWhere('i.quantity < p.safety_stock')
-      .orderBy('i.quantity', 'ASC')
-      .limit(200)
-      .getRawMany<Record<string, string | number | null>>();
+  /** 无筛选时的流水总数：优先读计数器，缺失时回退 COUNT(*) */
+  private async recordCounterTotal(companyId: number): Promise<number> {
+    try {
+      const rows: Array<{ n: string | number }> = await this.dataSource.query(
+        `SELECT n FROM sys_row_counter WHERE company_id = ? AND table_name = 'inventory_record'`,
+        [companyId],
+      );
+      if (rows[0]) return Number(rows[0].n);
+    } catch {
+      // 未跑迁移时回退
+    }
+    return this.recordRepo
+      .createQueryBuilder('r')
+      .where('r.company_id = :cid', { cid: companyId })
+      .getCount();
+  }
 
-    return rows.map((r) => ({
-      productId: Number(r.i_product_id),
-      productCode: String(r.product_code ?? ''),
-      productName: String(r.product_name ?? ''),
-      spec: (r.spec as string) ?? undefined,
-      unit: (r.unit as string) ?? undefined,
-      quantity: Number(r.i_quantity ?? 0),
-      safetyStock: Number(r.safety_stock ?? 0),
-      salePrice: Number(r.sale_price ?? 0),
-      isLow: true,
-    }));
+  /** 库存预警（低于安全库存） */
+  async alerts(limit = 200): Promise<InventoryItem[]> {
+    const companyId = TenantContext.companyId;
+    const capped = Math.min(Math.max(1, limit), 200);
+    return this.listCache.getOrSet(`inventory:${companyId}:alerts:${capped}`, 10_000, async () => {
+      const rows = await this.inventoryRepo
+        .createQueryBuilder('i')
+        .innerJoin(ProductEntity, 'p', 'p.id = i.product_id AND p.company_id = i.company_id')
+        .addSelect('p.code', 'product_code')
+        .addSelect('p.name', 'product_name')
+        .addSelect('p.spec', 'spec')
+        .addSelect('p.unit', 'unit')
+        .addSelect('p.safety_stock', 'safety_stock')
+        .addSelect('p.sale_price', 'sale_price')
+        .where('i.company_id = :cid', { cid: companyId })
+        .andWhere('i.quantity < p.safety_stock')
+        .orderBy('i.quantity', 'ASC')
+        .limit(capped)
+        .getRawMany<Record<string, string | number | null>>();
+
+      return rows.map((r) => ({
+        productId: Number(r.i_product_id),
+        productCode: String(r.product_code ?? ''),
+        productName: String(r.product_name ?? ''),
+        spec: (r.spec as string) ?? undefined,
+        unit: (r.unit as string) ?? undefined,
+        quantity: Number(r.i_quantity ?? 0),
+        safetyStock: Number(r.safety_stock ?? 0),
+        salePrice: Number(r.sale_price ?? 0),
+        isLow: true,
+      }));
+    });
   }
 
   /** 手工调整库存（盈亏） */

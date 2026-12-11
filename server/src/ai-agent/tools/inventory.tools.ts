@@ -714,17 +714,20 @@ export class InventoryAgentTools implements OnModuleInit {
           where: { id: In(productIds), companyId: ctx.companyId, status: 1 },
         });
         const productMap = new Map(products.map((p) => [p.id, p]));
-        const previewRows = await Promise.all(
-          items.map(async (i) => {
-            const product = productMap.get(i.productId);
-            if (!product) throw new BusinessException(`商品 ID ${i.productId} 不存在或已停用`, 40019);
-            const book = await this.currentQuantity(ctx.companyId, i.productId);
-            return {
-              label: product.name,
-              value: `账面 ${book} → 实盘 ${i.actualQty}（差异 ${round2(i.actualQty - book)}）`,
-            };
-          }),
-        );
+        // 一次查回全部商品库存，避免每个明细一次 findOne（N 个 SKU 就是 N 条 SQL）
+        const inventories = await this.inventoryRepo.find({
+          where: { companyId: ctx.companyId, productId: In(productIds) },
+        });
+        const stockMap = new Map(inventories.map((i) => [i.productId, i.quantity]));
+        const previewRows = items.map((i) => {
+          const product = productMap.get(i.productId);
+          if (!product) throw new BusinessException(`商品 ID ${i.productId} 不存在或已停用`, 40019);
+          const book = Number(stockMap.get(i.productId) ?? 0);
+          return {
+            label: product.name,
+            value: `账面 ${book} → 实盘 ${i.actualQty}（差异 ${round2(i.actualQty - book)}）`,
+          };
+        });
 
         const params = {
           remark: typeof args.remark === 'string' && args.remark ? args.remark : undefined,

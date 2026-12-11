@@ -6,6 +6,7 @@ import { RoleEntity, RolePermissionEntity } from '../entities/role.entity';
 import { UserRoleEntity } from '../entities/role.entity';
 import { TenantContext } from '../tenant/tenant-context';
 import { BusinessException } from '../common/exceptions/business.exception';
+import { TtlCache } from '../common/utils/ttl-cache';
 
 interface PermissionNode {
   id: number;
@@ -28,6 +29,8 @@ export class PermissionService {
   private readonly logger = new Logger(PermissionService.name);
   private readonly cache = new Map<string, { ts: number; codes: string[] }>();
   private readonly TTL_MS = 30_000;
+  /** 权限树是全局静态配置，60 秒缓存；改权限时 invalidateAll 会一起清掉 */
+  private readonly treeCache = new TtlCache();
 
   constructor(
     @InjectRepository(PermissionEntity)
@@ -72,15 +75,18 @@ export class PermissionService {
 
   invalidateAll(): void {
     this.cache.clear();
+    this.treeCache.clear();
   }
 
   /** 全部权限树（系统管理页/角色授权用） */
   async getAllTree(): Promise<PermissionNode[]> {
-    const list = await this.permissionRepo.find({
-      where: { status: 1 },
-      order: { sort: 'ASC', id: 'ASC' },
+    return this.treeCache.getOrSet('permissions:tree', 60_000, async () => {
+      const list = await this.permissionRepo.find({
+        where: { status: 1 },
+        order: { sort: 'ASC', id: 'ASC' },
+      });
+      return this.buildTree(list);
     });
-    return this.buildTree(list);
   }
 
   /** 当前用户可见的菜单树（侧边栏动态渲染）：

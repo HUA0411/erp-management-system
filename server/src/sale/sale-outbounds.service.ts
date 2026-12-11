@@ -2,18 +2,16 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { SaleOutboundEntity, SaleOutboundItemEntity } from '../entities/outbound.entity';
-import { BusinessException } from '../common/exceptions/business.exception';
-import { TenantContext } from '../tenant/tenant-context';
+import { TtlCache } from '../common/utils/ttl-cache';
+import {
+  docDate,
+  documentDetail,
+  listDocuments,
+  type DocumentQuery,
+  type DocumentQuerySpec,
+} from '../common/utils/document-query';
+import { formatDateTime } from '../common/utils/no-generator';
 import type { PageResult } from '@erp/shared';
-import { formatDate, formatDateTime } from '../common/utils/no-generator';
-
-export interface OutboundQuery {
-  page: number;
-  pageSize: number;
-  keyword?: string;
-  startDate?: string;
-  endDate?: string;
-}
 
 export interface OutboundDetail {
   id: number;
@@ -25,19 +23,14 @@ export interface OutboundDetail {
   totalAmount: number;
   remark?: string;
   createdAt: string;
-  items: Array<{
-    productId: number;
-    productName: string;
-    spec?: string;
-    unit?: string;
-    quantity: number;
-    price: number;
-    amount: number;
-  }>;
+  items?: unknown[];
 }
 
+/** 销售出库单列表/详情（与采购入库共用 document-query 的实现） */
 @Injectable()
 export class SaleOutboundsService {
+  private readonly listCache = new TtlCache();
+
   constructor(
     @InjectRepository(SaleOutboundEntity)
     private readonly outboundRepo: Repository<SaleOutboundEntity>,
@@ -45,56 +38,37 @@ export class SaleOutboundsService {
     private readonly itemRepo: Repository<SaleOutboundItemEntity>,
   ) {}
 
-  async list(query: OutboundQuery): Promise<PageResult<OutboundDetail>> {
-    const { page, pageSize, keyword, startDate, endDate } = query;
-    const qb = this.outboundRepo
-      .createQueryBuilder('o')
-      .where('o.company_id = :cid', { cid: TenantContext.companyId });
-    if (keyword) qb.andWhere('(o.outbound_no LIKE :kw OR o.customer_name LIKE :kw)', { kw: `%${keyword}%` });
-    if (startDate) qb.andWhere('o.outbound_date >= :startDate', { startDate });
-    if (endDate) qb.andWhere('o.outbound_date <= :endDate', { endDate });
-
-    const [rows, total] = await qb
-      .orderBy('o.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
-    return { list: rows.map((r) => this.toDetail(r)), total, page, pageSize };
-  }
-
-  async detail(id: number): Promise<OutboundDetail> {
-    const outbound = await this.outboundRepo.findOne({
-      where: { id, companyId: TenantContext.companyId },
-    });
-    if (!outbound) throw new BusinessException('出库单不存在', 40409);
-    const items = await this.itemRepo.find({ where: { outboundId: id } });
+  private get spec(): DocumentQuerySpec<SaleOutboundEntity, OutboundDetail> {
     return {
-      ...this.toDetail(outbound),
-      items: items.map((i) => ({
-        productId: i.productId,
-        productName: i.productName,
-        spec: i.spec ?? undefined,
-        unit: i.unit ?? undefined,
-        quantity: i.quantity,
-        price: i.price,
-        amount: i.amount,
-      })),
+      repo: this.outboundRepo,
+      itemRepo: this.itemRepo,
+      alias: 'o',
+      keywordColumns: ['outbound_no', 'customer_name'],
+      dateColumn: 'outbound_date',
+      keyPrefix: 'outbounds',
+      itemFk: 'outboundId',
+      notFoundCode: 40409,
+      notFoundMessage: '出库单不存在',
+      cache: this.listCache,
+      toDetail: (r) => ({
+        id: r.id,
+        outboundNo: r.outboundNo,
+        orderId: r.orderId ?? undefined,
+        customerId: r.customerId,
+        customerName: r.customerName,
+        outboundDate: docDate(r.outboundDate),
+        totalAmount: r.totalAmount,
+        remark: r.remark ?? undefined,
+        createdAt: formatDateTime(r.createdAt),
+      }),
     };
   }
 
-  private toDetail(r: SaleOutboundEntity): OutboundDetail {
-    const dateStr = typeof r.outboundDate === 'string' ? r.outboundDate : formatDate(r.outboundDate);
-    return {
-      id: r.id,
-      outboundNo: r.outboundNo,
-      orderId: r.orderId ?? undefined,
-      customerId: r.customerId,
-      customerName: r.customerName,
-      outboundDate: dateStr,
-      totalAmount: r.totalAmount,
-      remark: r.remark ?? undefined,
-      createdAt: formatDateTime(r.createdAt),
-      items: [],
-    };
+  list(query: DocumentQuery): Promise<PageResult<OutboundDetail>> {
+    return listDocuments(this.spec, query);
+  }
+
+  detail(id: number): Promise<OutboundDetail> {
+    return documentDetail(this.spec, id);
   }
 }

@@ -69,7 +69,7 @@ export class AuthService {
      * 把用户名一个个枚举出来。
      * 所以用户不存在时也对一个固定的假哈希跑一次同样的比对，让两条路径耗时一致。
      */
-    const passwordOk = bcrypt.compareSync(password, user?.password ?? DUMMY_BCRYPT_HASH);
+    const passwordOk = await bcrypt.compare(password, user?.password ?? DUMMY_BCRYPT_HASH);
     if (!user || !passwordOk) {
       if (user) await this.recordLoginFailure(user);
       throw genericFail;
@@ -181,10 +181,10 @@ export class AuthService {
       .andWhere('u.company_id = :cid', { cid: companyId })
       .getOne();
     if (!user) throw new UnauthorizedException('用户不存在');
-    if (!bcrypt.compareSync(oldPassword, user.password)) {
+    if (!(await bcrypt.compare(oldPassword, user.password))) {
       throw new BusinessException('原密码错误', 40104);
     }
-    const hash = bcrypt.hashSync(newPassword, 10);
+    const hash = await bcrypt.hash(newPassword, 10);
     // 同时刷新 pwd_changed_at：本次及此前签发的所有 token 会在 5 秒内全部失效
     await this.userRepo.update({ id: user.id }, { password: hash, pwdChangedAt: new Date() });
     return { ok: true };

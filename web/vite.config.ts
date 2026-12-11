@@ -29,6 +29,33 @@ export default defineConfig({
       '@erp/shared': fileURLToPath(new URL('../shared/src', import.meta.url)),
     },
   },
+  build: {
+    target: 'es2020',
+    sourcemap: false,
+    minify: 'esbuild',
+    /**
+     * 只拆「明确只在某个入口用」的大依赖：
+     *  - echarts / zrender：仅看板页，路由级懒加载；
+     *  - marked / dompurify：仅 AI 消息渲染，异步 chunk；
+     *  - vue / pinia / vue-router：各页面共享且体积稳定，单独成 chunk 便于长期缓存。
+     *
+     * 注意不要把 Element Plus 整体并成一个 vendor chunk：入口（登录/布局）也用到它，
+     * 合并后 index.html 会 modulepreload 整个 800KB（gzip 254KB）的大包，
+     * 把首屏拉大。交给 Rollup 按路由自动拆，每个页面只带自己用到的组件。
+     */
+    rollupOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('echarts') || id.includes('zrender')) return 'vendor-charts';
+          if (id.includes('marked') || id.includes('dompurify')) return 'vendor-markdown';
+          if (id.includes('/vue/') || id.includes('vue-router') || id.includes('/pinia/'))
+            return 'vendor-vue';
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     host: true,

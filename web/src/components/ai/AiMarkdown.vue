@@ -1,5 +1,12 @@
 <template>
-  <div class="ai-markdown" v-html="html"></div>
+  <!--
+    流式期间用纯文本渲染，结束后再做一次 Markdown 解析。
+    原实现每个 token 都触发 computed 对全文 marked.parse + DOMPurify.sanitize + v-html 替换，
+    复杂度接近 O(n²)：一次 2000 字的回答、30 token/s，就是几百次全量解析和整段 DOM 重建。
+    纯文本阶段浏览器只追加文本节点，成本线性、肉眼几乎无差别（最终结果仍是完整 Markdown）。
+  -->
+  <pre v-if="streaming" class="ai-markdown ai-stream-text">{{ content }}</pre>
+  <div v-else class="ai-markdown" v-html="html"></div>
 </template>
 
 <script setup lang="ts">
@@ -7,7 +14,7 @@ import { computed } from 'vue';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 
-const props = defineProps<{ content: string }>();
+const props = defineProps<{ content: string; streaming?: boolean }>();
 
 marked.setOptions({
   breaks: true, // 单换行渲染为 <br>
@@ -28,6 +35,16 @@ const html = computed(() => {
   line-height: 1.7;
   color: var(--text-1);
   word-break: break-word;
+
+  /* 流式阶段的纯文本：保留换行，字体与最终 Markdown 一致，避免结束后跳动 */
+  &.ai-stream-text {
+    margin: 0;
+    white-space: pre-wrap;
+    font-family: inherit;
+    font-size: var(--fs-base);
+    line-height: 1.7;
+    color: var(--text-1);
+  }
 
   :deep(p) {
     margin: 0 0 6px;

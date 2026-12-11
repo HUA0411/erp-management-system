@@ -100,7 +100,7 @@ export class UsersService {
       this.userRepo.create({
         companyId,
         username: data.username,
-        password: bcrypt.hashSync(data.password, 10),
+        password: await bcrypt.hash(data.password, 10),
         realName: data.realName,
         phone: data.phone,
         email: data.email,
@@ -162,7 +162,10 @@ export class UsersService {
       throw new BusinessException('无权重置平台超级管理员的密码', 40003);
     }
     // 管理员重置密码同样要吊销目标用户已签发的 token
-    await this.userRepo.update({ id }, { password: bcrypt.hashSync(password, 10), pwdChangedAt: new Date() });
+    await this.userRepo.update(
+      { id },
+      { password: await bcrypt.hash(password, 10), pwdChangedAt: new Date() },
+    );
     this.logger.log(`password reset for user #${id}`);
   }
 

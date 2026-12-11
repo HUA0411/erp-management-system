@@ -151,7 +151,11 @@
                 <div v-if="msg.role === 'assistant'" class="msg-avatar">AI</div>
                 <div class="msg-content">
                   <div v-if="msg.content" class="msg-bubble">
-                    <AiMarkdown v-if="msg.role === 'assistant'" :content="msg.content" />
+                    <AiMarkdown
+                      v-if="msg.role === 'assistant'"
+                      :content="msg.content"
+                      :streaming="streaming && idx === messages.length - 1"
+                    />
                     <template v-else>{{ msg.content }}</template>
                   </div>
                   <div
@@ -215,14 +219,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 // 全局图标注册已移除，模板里用到的图标必须显式引入
 import { ChatDotRound } from '@element-plus/icons-vue';
 import { agentApi } from '@/api';
 import AiCards from './AiCards.vue';
 import type { ComponentPublicInstance } from 'vue';
-import AiMarkdown from './AiMarkdown.vue';
+/**
+ * marked + DOMPurify 约 52KB gzip，只在真正渲染 AI 消息时才需要。
+ * 改成异步组件后，这两个库从「每个登录页都加载」变为「第一次对话时加载」。
+ */
+const AiMarkdown = defineAsyncComponent(() => import('./AiMarkdown.vue'));
 import { aiProviderPresets } from '@/config/ai-providers';
 import type { AiCard, AiChatResult, AiConfigView, AiConversationBrief, AiReport } from '@erp/shared';
 
@@ -324,9 +332,11 @@ const report = ref<AiReport | null>(null);
 const refreshing = ref(false);
 const badgeCount = ref(0);
 
-onMounted(async () => {
-  await loadStatus();
-});
+/**
+ * 状态/缺货汇报改为「第一次打开抽屉时」再拉。
+ * 原先 onMounted 就发 /ai-agent/status，配置成功后立刻再发 latest-report ——
+ * 每个登录用户无论用不用 AI，首屏都多 2 个请求、多一轮串行等待。
+ */
 
 async function loadStatus() {
   try {
@@ -523,6 +533,25 @@ async function runChat(message: string) {
   thinking.value = true;
   streaming.value = true;
   scrollToBottom();
+
+  /**
+   * token 先攒在普通变量里，每 80ms 批量刷进响应式 content。
+   * 服务端每个 token 都会发一个 text 事件（20–50 个/秒），逐条赋值会触发同样频率的
+   * 组件更新和滚动布局；批量后 UI 更新次数降到约 12 次/秒，肉眼仍是连续输出。
+   */
+  let pendingText = '';
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushText = (): void => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!pendingText) return;
+    assistantMsg.content += pendingText;
+    pendingText = '';
+    scrollToBottom();
+  };
+
   try {
     await streamChat(
       JSON.stringify({
@@ -532,14 +561,17 @@ async function runChat(message: string) {
       }),
       (evt) => {
         if (evt.type === 'text' && evt.text) {
-          assistantMsg.content += evt.text;
-          scrollToBottom();
+          pendingText += evt.text;
+          if (!flushTimer) flushTimer = setTimeout(flushText, 80);
         } else if (evt.type === 'card' && evt.card) {
+          flushText();
           assistantMsg.cards!.push(evt.card);
           scrollToBottom();
         } else if (evt.type === 'done') {
+          flushText();
           conversationId.value = (evt.data as AiChatResult).conversationId;
         } else if (evt.type === 'error') {
+          flushText();
           const d = evt.data as { code?: number; message?: string } | undefined;
           if (d?.message?.includes('配置')) {
             void loadStatus().then(() => {
@@ -552,12 +584,14 @@ async function runChat(message: string) {
       },
     );
   } catch (err) {
+    flushText();
     if ((err as Error)?.name === 'AbortError') {
       assistantMsg.content = assistantMsg.content || '已停止生成，可重新发送。';
     } else {
       assistantMsg.content = assistantMsg.content || '网络错误，请稍后重试。';
     }
   } finally {
+    flushText();
     streaming.value = false;
     thinking.value = false;
     scrollToBottom();

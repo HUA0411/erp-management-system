@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { SaleOrderEntity, SaleOrderItemEntity } from '../entities/sale.entity';
 import { SaleOutboundEntity, SaleOutboundItemEntity } from '../entities/outbound.entity';
 import { CustomerEntity } from '../entities/partner.entity';
@@ -8,15 +8,13 @@ import { ProductEntity } from '../entities/product.entity';
 import { InventoryService } from '../inventory/inventory.service';
 import { BusinessException } from '../common/exceptions/business.exception';
 import { TenantContext } from '../tenant/tenant-context';
-import { formatDateTime, formatDate, nextNo, round2, sleep, todayLocal } from '../common/utils/no-generator';
+import { formatDateTime, formatDate, nextNo, round2, todayLocal } from '../common/utils/no-generator';
+import { prepareOrderLines, withTxRetry, type OrderLineInput } from '../common/utils/order-support';
 import { claimStatus } from '../common/utils/claim-status';
+import { TtlCache } from '../common/utils/ttl-cache';
 import type { PageResult, SaleOrderItem } from '@erp/shared';
 
-export interface OrderLineInput {
-  productId: number;
-  quantity: number;
-  price: number;
-}
+export type { OrderLineInput };
 
 export interface SaleOrderQuery {
   page: number;
@@ -30,6 +28,8 @@ export interface SaleOrderQuery {
 @Injectable()
 export class SaleOrdersService {
   private readonly logger = new Logger(SaleOrdersService.name);
+  /** 列表总数缓存：COUNT 在大表上是 O(行数)，同一筛选条件 5 秒内复用精确值 */
+  private readonly listCache = new TtlCache();
 
   constructor(
     @InjectDataSource() private readonly dataSource: DataSource,
@@ -52,11 +52,17 @@ export class SaleOrdersService {
     if (startDate) qb.andWhere('o.order_date >= :startDate', { startDate });
     if (endDate) qb.andWhere('o.order_date <= :endDate', { endDate });
 
-    const [rows, total] = await qb
-      .orderBy('o.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
+    // count 与分页查询并行；count 结果按「租户+筛选条件」缓存 5 秒
+    const countQb = qb.clone();
+    const countKey = `sale-orders:total:${TenantContext.companyId}:${keyword ?? ''}:${status ?? ''}:${startDate ?? ''}:${endDate ?? ''}`;
+    const [rows, total] = await Promise.all([
+      qb
+        .orderBy('o.id', 'DESC')
+        .skip((page - 1) * pageSize)
+        .take(pageSize)
+        .getMany(),
+      this.listCache.getOrSet(countKey, 5_000, () => countQb.getCount()),
+    ]);
     return { list: rows.map((o) => this.toItem(o)), total, page, pageSize };
   }
 
@@ -84,15 +90,16 @@ export class SaleOrdersService {
     items: OrderLineInput[];
   }): Promise<SaleOrderItem> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const customer = await this.customerRepo.findOne({
       where: { id: dto.customerId, companyId, status: 1 },
     });
     if (!customer) throw new BusinessException('客户不存在或已停用', 40028);
 
-    const prepared = await this.prepareItems(dto.items);
-    const total = round2(prepared.lines.reduce((s, l) => s + l.amount, 0));
+    const lines = await prepareOrderLines(this.productRepo, companyId, dto.items);
+    const total = round2(lines.reduce((s, l) => s + l.amount, 0));
 
-    const orderId = await this.withNoRetry(async (manager) => {
+    const orderId = await withTxRetry(this.dataSource, async (manager) => {
       const orderNo = await nextNo(manager, 'sale_order', 'order_no', companyId, 'SO');
       const id = await manager
         .getRepository(SaleOrderEntity)
@@ -110,9 +117,7 @@ export class SaleOrdersService {
         })
         .then((r) => r.identifiers[0].id as number);
 
-      await manager
-        .getRepository(SaleOrderItemEntity)
-        .insert(prepared.lines.map((l) => ({ orderId: id, ...l })));
+      await manager.getRepository(SaleOrderItemEntity).insert(lines.map((l) => ({ orderId: id, ...l })));
       return id;
     });
     const order = await this.detail(orderId);
@@ -125,6 +130,7 @@ export class SaleOrdersService {
     dto: { customerId?: number; orderDate?: string; remark?: string; items?: OrderLineInput[] },
   ): Promise<SaleOrderItem> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const order = await this.mustFind(id);
     if (order.status !== 'draft') throw new BusinessException('仅草稿状态的订单可编辑', 40029);
 
@@ -134,12 +140,8 @@ export class SaleOrdersService {
     if (dto.customerId && !customer) throw new BusinessException('客户不存在或已停用', 40028);
 
     let total = order.totalAmount;
-    let newLines: Awaited<ReturnType<typeof this.prepareItems>>['lines'] | undefined;
-    if (dto.items) {
-      const prepared = await this.prepareItems(dto.items);
-      newLines = prepared.lines;
-      total = round2(prepared.lines.reduce((s, l) => s + l.amount, 0));
-    }
+    const newLines = dto.items ? await prepareOrderLines(this.productRepo, companyId, dto.items) : undefined;
+    if (dto.items) total = round2(newLines!.reduce((s, l) => s + l.amount, 0));
 
     /**
      * 编辑也必须抢锁。原先的写法有两个并发问题：
@@ -152,7 +154,7 @@ export class SaleOrdersService {
      *
      * 现在事务内第一步先把订单行锁住并校验状态，全程持锁，两者都不会发生。
      */
-    await this.withNoRetry(async (manager) => {
+    await withTxRetry(this.dataSource, async (manager) => {
       const locked: Array<{ status: string }> = await manager.query(
         'SELECT status FROM sale_order WHERE id = ? AND company_id = ? FOR UPDATE',
         [id, companyId],
@@ -185,6 +187,7 @@ export class SaleOrdersService {
    */
   async remove(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     await this.mustFind(id);
     await this.dataSource.transaction(async (manager) => {
       const res = await manager.getRepository(SaleOrderEntity).delete({ id, companyId, status: 'draft' });
@@ -202,6 +205,7 @@ export class SaleOrdersService {
    */
   async confirm(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     await this.mustFind(id);
     const count = await this.itemRepo.count({ where: { orderId: id } });
     if (!count) throw new BusinessException('订单没有明细，无法确认', 40032);
@@ -214,6 +218,7 @@ export class SaleOrdersService {
 
   async cancel(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     await this.mustFind(id);
 
     const claimed = await this.dataSource.transaction((manager) =>
@@ -234,6 +239,7 @@ export class SaleOrdersService {
    */
   async outbound(id: number): Promise<{ outboundNo: string }> {
     const companyId = TenantContext.companyId;
+    this.invalidateList(companyId);
     const order = await this.mustFind(id);
     if (order.status !== 'confirmed') {
       throw new BusinessException('仅已确认的订单可出库', 40034);
@@ -241,7 +247,7 @@ export class SaleOrdersService {
     const items = await this.itemRepo.find({ where: { orderId: id } });
     if (!items.length) throw new BusinessException('订单没有明细', 40035);
 
-    return this.withNoRetry(async (manager) => {
+    return withTxRetry(this.dataSource, async (manager) => {
       const claimed = await claimStatus(manager, SaleOrderEntity, { id, companyId }, 'confirmed', 'outbound');
       if (!claimed) throw new BusinessException('该订单已被处理，请刷新后重试', 40040);
 
@@ -301,60 +307,9 @@ export class SaleOrdersService {
     });
   }
 
-  private async prepareItems(items: OrderLineInput[]) {
-    const productIds = [...new Set(items.map((i) => i.productId))];
-    const products = await this.productRepo.find({
-      where: { id: In(productIds), companyId: TenantContext.companyId, status: 1 },
-    });
-    const productMap = new Map(products.map((p) => [p.id, p]));
-    const lines = items.map((i) => {
-      const product = productMap.get(i.productId);
-      if (!product) throw new BusinessException(`商品 ID ${i.productId} 不存在或已停用`, 40019);
-      return {
-        productId: product.id,
-        productName: product.name,
-        spec: product.spec ?? undefined,
-        unit: product.unit ?? undefined,
-        quantity: i.quantity,
-        price: round2(i.price),
-        amount: round2(i.quantity * i.price),
-      };
-    });
-    return { lines, products };
-  }
-
-  /**
-   * 事务重试：仅针对可重试的数据库错误。
-   *
-   * 1062 唯一键冲突 —— 取号并发兜底（改用 seq_counter 后应极少触发）
-   * 1213 死锁、1205 锁等待超时 —— InnoDB 主动回滚，重试是标准处理方式
-   *
-   * 每次重试前加随机退避：失败的事务如果同时重试会再次撞在一起
-   * （原先无退避，8 个并发请求重试时步调一致，3 次机会只够 3 个成功）。
-   * 重试次数用尽后抛出可读的业务异常，而不是让 QueryFailedError 冒到
-   * 全局过滤器变成光秃秃的「服务器内部错误」。
-   */
-  private async withNoRetry<T>(fn: (manager: EntityManager) => Promise<T>): Promise<T> {
-    const MAX_ATTEMPTS = 4;
-    let lastError: unknown;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      try {
-        return await this.dataSource.transaction(fn);
-      } catch (err) {
-        lastError = err;
-        const errno = (err as { errno?: number })?.errno;
-        const retryable = errno === 1062 || errno === 1213 || errno === 1205;
-        if (retryable && attempt < MAX_ATTEMPTS - 1) {
-          await sleep(15 + Math.floor(Math.random() * 45) * (attempt + 1));
-          continue;
-        }
-        if (retryable) {
-          throw new BusinessException('当前操作较为频繁，请稍后重试', 40039);
-        }
-        throw err;
-      }
-    }
-    throw lastError;
+  /** 任何写操作都让该租户的列表总数缓存失效，避免「刚建的单不计入总数」 */
+  private invalidateList(companyId: number): void {
+    this.listCache.deletePrefix(`sale-orders:total:${companyId}:`);
   }
 
   private async mustFind(id: number): Promise<SaleOrderEntity> {

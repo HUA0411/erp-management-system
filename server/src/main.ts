@@ -7,6 +7,7 @@ import { ValidationPipe, Logger } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
@@ -62,7 +63,9 @@ async function warnDefaultPasswords(dataSource: DataSource): Promise<void> {
          WHERE username IN (${SEEDED.map(() => '?').join(',')}) AND status = 1`,
         SEEDED,
       );
-    const stillDefault = rows.filter((r) => bcrypt.compareSync(DEFAULT_PASSWORD, r.password));
+    // 异步比对：bcryptjs 的 Sync 版本会阻塞事件循环数百毫秒，启动后立刻卡住所有请求
+    const checks = await Promise.all(rows.map((r) => bcrypt.compare(DEFAULT_PASSWORD, r.password)));
+    const stillDefault = rows.filter((_r, i) => checks[i]);
     if (!stillDefault.length) return;
 
     const names = stillDefault.map((r) => (r.is_super_admin ? `${r.username}(超管)` : r.username)).join('、');
@@ -89,6 +92,31 @@ async function bootstrap(): Promise<void> {
 
   app.setGlobalPrefix('api');
   app.disable('x-powered-by');
+
+  /**
+   * 优雅停机：收到 SIGTERM 后停止接收新请求、等待在途请求完成再关闭连接池。
+   * PM2 / k8s 滚动发布时不做这一步，正在提交的订单事务会被直接切断。
+   */
+  app.enableShutdownHooks();
+
+  /**
+   * 请求追踪：为每个请求生成/透传 X-Request-Id，并在响应结束时记录慢请求与 5xx。
+   * 线上排查「用户说下单失败」时，前端日志里的 request-id 能直接对上服务端那一行。
+   */
+  const httpLogger = new Logger('HTTP');
+  app.use((req: any, res: any, next: () => void) => {
+    const incoming = req.headers['x-request-id'];
+    const requestId = typeof incoming === 'string' && incoming ? incoming : randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    const startedAt = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - startedAt;
+      const line = `${req.method} ${req.originalUrl} ${res.statusCode} ${ms}ms rid=${requestId}`;
+      if (res.statusCode >= 500) httpLogger.error(line);
+      else if (ms >= 1000) httpLogger.warn(line);
+    });
+    next();
+  });
 
   /**
    * 反向代理场景下 req.ip 才是真实客户端 IP，限流才有意义。

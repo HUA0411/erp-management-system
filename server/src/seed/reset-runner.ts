@@ -32,6 +32,8 @@ const BUSINESS_TABLES = [
   'ai_pending_action',
   'ai_report',
   'ai_usage_daily',
+  // 追加型流水表的行数计数器：业务数据清空后必须一起归零，否则分页总数还是旧值
+  'sys_row_counter',
 ];
 
 /**

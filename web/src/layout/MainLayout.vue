@@ -99,13 +99,13 @@
       </template>
     </el-dialog>
 
-    <!-- AI 智能助手（右下角悬浮） -->
-    <AiAssistant />
+    <!-- AI 智能助手（右下角悬浮）：首屏渲染完成后的空闲时间再挂载 -->
+    <AiAssistant v-if="aiReady" />
   </el-container>
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus';
 import { ElSubMenu, ElMenuItem, ElIcon } from 'element-plus';
@@ -115,7 +115,29 @@ import { resolveMenuIcon } from './menu-icons';
 import { useUserStore } from '@/stores/user';
 import { authApi } from '@/api';
 import { brand } from '@/config/brand';
-import AiAssistant from '@/components/ai/AiAssistant.vue';
+/**
+ * AI 助手异步加载：它依赖 marked/DOMPurify 等约 50KB gzip 的库。
+ * 静态 import 会把整个 AI 面板打进 MainLayout chunk，导致每个已登录页面
+ * 首屏都要解析、下载这段并不一定用到的代码。异步组件让主布局先渲染，
+ * AI 面板在独立 chunk 里并行加载（点击后通过 open() 拉状态）。
+ */
+const AiAssistant = defineAsyncComponent(() => import('@/components/ai/AiAssistant.vue'));
+
+/**
+ * 等浏览器空闲再挂载 AI 助手，避免它的 chunk 和首个业务路由抢带宽/主线程。
+ * 最多等 2 秒，保证用户很快能看到悬浮按钮。
+ */
+const aiReady = ref(false);
+onMounted(() => {
+  const enable = (): void => {
+    aiReady.value = true;
+  };
+  if ('requestIdleCallback' in window) {
+    window.requestIdleCallback(enable, { timeout: 2000 });
+  } else {
+    window.setTimeout(enable, 1500);
+  }
+});
 import type { MenuNode } from '@erp/shared';
 
 const userStore = useUserStore();

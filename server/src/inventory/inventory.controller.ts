@@ -66,8 +66,9 @@ export class InventoryController {
 
   @Get('alerts')
   @RequirePermissions('inventory:alert:view')
-  alerts() {
-    return this.inventoryService.alerts();
+  alerts(@Query('limit') limit?: string) {
+    const n = Number(limit);
+    return this.inventoryService.alerts(Number.isFinite(n) && n > 0 ? n : undefined);
   }
 
   @Post('adjust')

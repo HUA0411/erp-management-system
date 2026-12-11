@@ -3,9 +3,17 @@
 import '@fontsource/inter/latin-400.css';
 import '@fontsource/inter/latin-500.css';
 import '@fontsource/inter/latin-600.css';
-import '@fontsource/noto-sans-sc/chinese-simplified-400.css';
-import '@fontsource/noto-sans-sc/chinese-simplified-500.css';
-import '@fontsource/noto-sans-sc/chinese-simplified-600.css';
+/**
+ * 中文用 unicode-range 分片入口（400/600），而不是 chinese-simplified-*.css。
+ *
+ * 后者整个文件只有一个 @font-face、一个 1.1–1.2MB 的 woff2，且没有 unicode-range：
+ * 打开任何页面（包括登录页）都要先下 3 个完整字重约 3.5MB，首屏被字体卡住数秒。
+ * 分片入口有 101 个 @font-face，浏览器只下载页面实际用到的字符区间，
+ * 典型 ERP 页面只需要其中几片（几十到几百 KB）。
+ * 500 字重只用于两处强调，直接去掉、由浏览器用 400/600 就近回退。
+ */
+import '@fontsource/noto-sans-sc/400.css';
+import '@fontsource/noto-sans-sc/600.css';
 
 /**
  * Element Plus 样式：只引这两个编程式组件的样式。

@@ -268,27 +268,39 @@ async function loadTrend() {
   renderTrend();
 }
 
-onMounted(async () => {
-  const [s, tp, top, recent, alertList] = await Promise.all([
+onMounted(() => {
+  /**
+   * 首屏只等 4 个看板核心请求。
+   * 原实现把「库存预警」也塞进 Promise.all，并且所有数据要等中文字体下载完
+   * （分片字体改造前是 3.5MB）才一起赋值 —— 任一慢请求或字体慢都会让整页空白。
+   */
+  void Promise.all([
     dashboardApi.summary(),
     dashboardApi.saleTrend(30),
     dashboardApi.topProducts(8),
     dashboardApi.recentOrders(),
-    inventoryApi.alerts().catch(() => [] as InventoryItem[]),
-  ]);
-  // 货架单独取一次，并且不阻塞首屏：拿不到就先空着，别把整个看板拖住
+  ]).then(async ([s, tp, top, recent]) => {
+    summary.value = s;
+    trendPoints.value = tp;
+    topProducts.value = top;
+    recentOrders.value = recent;
+    // 字体只影响 Canvas 中文；最多等 1.5 秒，超时也用系统字体先画出来
+    await Promise.race([fontsReady, new Promise<void>((resolve) => setTimeout(resolve, 1500))]);
+    renderTrend();
+    renderTop();
+  });
+
+  // 预警只需要看板上的 6 条，独立加载、不阻塞统计卡和图表
+  inventoryApi
+    .alerts(6)
+    .then((list) => (alerts.value = list))
+    .catch(() => (alerts.value = [] as InventoryItem[]));
+
+  // 货架同样独立加载
   inventoryApi
     .current({ page: 1, pageSize: 12 })
     .then((res) => (shelfItems.value = res.list))
     .catch(() => (shelfItems.value = []));
-  await fontsReady; // 中文字体就绪后再画，否则 Canvas 上的中文变方框
-  summary.value = s;
-  trendPoints.value = tp;
-  topProducts.value = top;
-  recentOrders.value = recent;
-  alerts.value = alertList;
-  renderTrend();
-  renderTop();
 });
 
 onUnmounted(() => {

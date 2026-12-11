@@ -134,7 +134,7 @@ export const inventoryApi = {
     http.get<never, PageResult<InventoryItem>>('/inventory', { params }),
   records: (params: Record<string, unknown>) =>
     http.get<never, PageResult<InventoryRecordItem>>('/inventory/records', { params }),
-  alerts: () => http.get<never, InventoryItem[]>('/inventory/alerts'),
+  alerts: (limit?: number) => http.get<never, InventoryItem[]>('/inventory/alerts', { params: { limit } }),
   adjust: (productId: number, delta: number, remark?: string) =>
     http.post('/inventory/adjust', { productId, delta, remark }),
 };

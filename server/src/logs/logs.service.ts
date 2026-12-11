@@ -1,9 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { OperationLogEntity } from '../entities/operation-log.entity';
 import { TenantContext } from '../tenant/tenant-context';
 import { formatDateTime } from '../common/utils/no-generator';
+import { TtlCache } from '../common/utils/ttl-cache';
 
 /** 操作日志查询条件 */
 export interface LogQuery {
@@ -36,10 +37,13 @@ export interface LogItem {
 @Injectable()
 export class LogsService {
   private readonly logger = new Logger(LogsService.name);
+  private readonly listCache = new TtlCache();
 
   constructor(
     @InjectRepository(OperationLogEntity)
     private readonly logRepo: Repository<OperationLogEntity>,
+    @InjectDataSource()
+    private readonly dataSource: DataSource,
   ) {}
 
   async record(module: string, action: string, params?: unknown): Promise<void> {
@@ -56,6 +60,14 @@ export class LogsService {
       entity.path = ctx.path ? ctx.path.slice(0, 128) : '/api';
       entity.ip = ctx.ip ?? '';
       await this.logRepo.save(entity);
+      // 精确行数 +1，列表页的总数就不用再扫全表
+      await this.dataSource.query(
+        `INSERT INTO sys_row_counter (company_id, table_name, n) VALUES (?, 'sys_operation_log', 1)
+         ON DUPLICATE KEY UPDATE n = n + 1`,
+        [ctx.companyId],
+      );
+      // 带筛选条件的 COUNT 缓存失效
+      this.listCache.deletePrefix(`logs:total:${ctx.companyId}:`);
     } catch (err) {
       this.logger.warn(`[审计] 操作日志记录失败: ${(err as Error).message}`);
     }
@@ -80,11 +92,19 @@ export class LogsService {
       });
     }
 
-    const [rows, total] = await qb
-      .orderBy('l.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
+    const countQb = qb.clone();
+    const countKey = `logs:total:${companyId}:${module ?? ''}:${keyword ?? ''}`;
+    const hasFilter = !!(module || keyword);
+    const [rows, total] = await Promise.all([
+      qb
+        .orderBy('l.id', 'DESC')
+        .skip((page - 1) * pageSize)
+        .take(pageSize)
+        .getMany(),
+      hasFilter
+        ? this.listCache.getOrSet(countKey, 3_000, () => countQb.getCount())
+        : this.counterTotal(companyId),
+    ]);
 
     return {
       list: rows.map((l) => ({
@@ -101,6 +121,23 @@ export class LogsService {
       page,
       pageSize,
     };
+  }
+
+  /**
+   * 无筛选时的精确总数：优先读计数器（O(1)）。
+   * 计数器行缺失（迁移前/空租户）时回退到 COUNT(*)，保证不会返回 0 条却显示有数据。
+   */
+  private async counterTotal(companyId: number): Promise<number> {
+    try {
+      const rows: Array<{ n: string | number }> = await this.dataSource.query(
+        `SELECT n FROM sys_row_counter WHERE company_id = ? AND table_name = 'sys_operation_log'`,
+        [companyId],
+      );
+      if (rows[0]) return Number(rows[0].n);
+    } catch {
+      // 计数器表还没建（未跑迁移）时走回退
+    }
+    return this.logRepo.createQueryBuilder('l').where('l.company_id = :cid', { cid: companyId }).getCount();
   }
 
   private truncate(params: unknown, max = 5000): string {

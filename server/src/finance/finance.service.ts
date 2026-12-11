@@ -8,6 +8,7 @@ import { SaleOrderEntity } from '../entities/sale.entity';
 import { BusinessException } from '../common/exceptions/business.exception';
 import { TenantContext } from '../tenant/tenant-context';
 import { formatDateTime, formatDate, nextNo, sleep } from '../common/utils/no-generator';
+import { TtlCache } from '../common/utils/ttl-cache';
 import type { AccountSummary, PageResult, PartnerType, PaymentItem, PaymentType } from '@erp/shared';
 
 export interface PaymentQuery {
@@ -23,6 +24,7 @@ export interface PaymentQuery {
 @Injectable()
 export class FinanceService {
   private readonly logger = new Logger(FinanceService.name);
+  private readonly listCache = new TtlCache();
 
   constructor(
     @InjectDataSource() private readonly dataSource: DataSource,
@@ -49,11 +51,16 @@ export class FinanceService {
     if (startDate) qb.andWhere('p.pay_date >= :startDate', { startDate });
     if (endDate) qb.andWhere('p.pay_date <= :endDate', { endDate });
 
-    const [rows, total] = await qb
-      .orderBy('p.id', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize)
-      .getManyAndCount();
+    const countQb = qb.clone();
+    const countKey = `payments:total:${TenantContext.companyId}:${keyword ?? ''}:${type ?? ''}:${partnerType ?? ''}:${startDate ?? ''}:${endDate ?? ''}`;
+    const [rows, total] = await Promise.all([
+      qb
+        .orderBy('p.id', 'DESC')
+        .skip((page - 1) * pageSize)
+        .take(pageSize)
+        .getMany(),
+      this.listCache.getOrSet(countKey, 5_000, () => countQb.getCount()),
+    ]);
 
     return {
       list: rows.map((p) => ({
@@ -88,6 +95,7 @@ export class FinanceService {
     requestId?: string;
   }): Promise<PaymentEntity> {
     const companyId = TenantContext.companyId;
+    this.listCache.deletePrefix(`payments:total:${companyId}:`);
 
     /**
      * 幂等：带 requestId 的重复提交直接返回首次创建的那条。
@@ -211,6 +219,7 @@ export class FinanceService {
 
   async remove(id: number): Promise<void> {
     const companyId = TenantContext.companyId;
+    this.listCache.deletePrefix(`payments:total:${companyId}:`);
     const payment = await this.paymentRepo.findOne({ where: { id, companyId } });
     if (!payment) throw new BusinessException('收付款单不存在', 40411);
 

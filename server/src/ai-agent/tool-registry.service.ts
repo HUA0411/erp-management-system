@@ -16,6 +16,11 @@ export interface ToolDescriptor {
 @Injectable()
 export class ToolRegistryService {
   private readonly tools = new Map<string, AgentTool>();
+  /**
+   * 工具描述缓存：权限码组合固定时，schema 对象完全一致。
+   * 每轮对话都要把同一份 tools 序列化后发给模型，缓存引用可以省掉每轮的过滤与重建。
+   */
+  private readonly describeCache = new Map<string, ToolDescriptor[]>();
 
   register(tools: AgentTool[]): void {
     for (const tool of tools) {
@@ -43,10 +48,17 @@ export class ToolRegistryService {
   }
 
   describeFor(permissionCodes: string[]): ToolDescriptor[] {
-    return this.listFor(permissionCodes).map((t) => ({
-      type: 'function',
+    const key = permissionCodes.includes('*') ? '*' : [...permissionCodes].sort().join(',');
+    const hit = this.describeCache.get(key);
+    if (hit) return hit;
+    const descriptors: ToolDescriptor[] = this.listFor(permissionCodes).map((t) => ({
+      type: 'function' as const,
       function: { name: t.name, description: t.description, parameters: t.schema },
     }));
+    // 权限组合数量有限（按角色），加个上限防止异常输入撑爆内存
+    if (this.describeCache.size >= 100) this.describeCache.clear();
+    this.describeCache.set(key, descriptors);
+    return descriptors;
   }
 
   /**
